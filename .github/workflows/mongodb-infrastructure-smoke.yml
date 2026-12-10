@@ -1,0 +1,101 @@
+name: MongoDB infrastructure smoke
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      MONGO_IMAGE: docker.io/library/mongo:8.0@sha256:72a51205e88be11dd16c77a37b9a491ee9b5a0432dccb1968d2e020b8a360412
+      MONGO_CONTAINER: luxurystay-mongodb-smoke
+    steps:
+      - name: Start MongoDB on runner loopback
+        shell: bash
+        run: |
+          docker run --detach --platform linux/amd64 --name "$MONGO_CONTAINER" \
+            --network host --tmpfs /data/db --tmpfs /data/configdb \
+            "$MONGO_IMAGE" mongod --port 27018 --bind_ip 127.0.0.1 \
+            --replSet luxurystay_test_rs
+
+      - name: Initialize replica set and verify the advertised member
+        shell: bash
+        run: |
+          mongo_eval() {
+            timeout 8s docker exec "$MONGO_CONTAINER" mongosh --norc --quiet "$1" --eval "$2"
+          }
+
+          wait_for_mongo() {
+            local description="$1" endpoint="$2" query="$3"
+            local deadline=$((SECONDS + 60))
+            until mongo_eval "$endpoint" "$query" >/dev/null 2>&1; do
+              if (( SECONDS >= deadline )); then
+                echo "::error::Timed out waiting for MongoDB $description on port 27018."
+                return 1
+              fi
+              sleep 1
+            done
+          }
+
+          direct_uri='mongodb://127.0.0.1:27018/admin?directConnection=true&serverSelectionTimeoutMS=2000'
+          member_uri='mongodb://localhost:27018/admin?replicaSet=luxurystay_test_rs&directConnection=true&serverSelectionTimeoutMS=2000'
+
+          wait_for_mongo 'ping readiness' "$direct_uri" 'if (db.runCommand({ ping: 1 }).ok !== 1) quit(1)'
+          mongo_eval "$direct_uri" '
+            const result = db.runCommand({
+              replSetInitiate: {
+                _id: "luxurystay_test_rs",
+                members: [{ _id: 0, host: "localhost:27018" }]
+              }
+            });
+            if (result.ok !== 1) { printjson(result); quit(1); }
+          '
+
+          wait_for_mongo 'writable primary' "$direct_uri" 'if (db.hello().isWritablePrimary !== true) quit(1)'
+
+          # Linux host networking shares the runner namespace with the container.
+          listeners="$(ss -H -ltn 'sport = :27018' | awk '{ print $4 }')"
+          if [[ "$listeners" != '127.0.0.1:27018' ]]; then
+            echo "::error::Expected a single IPv4 loopback listener on port 27018, found: $listeners"
+            exit 1
+          fi
+          timeout 5s bash -c ': >/dev/tcp/127.0.0.1/27018'
+
+          # Connect through the advertised hostname and verify the actual server response.
+          mongo_eval "$member_uri" '
+            const hello = db.hello();
+            if (
+              hello.isWritablePrimary !== true ||
+              hello.setName !== "luxurystay_test_rs" ||
+              hello.me !== "localhost:27018" ||
+              hello.primary !== "localhost:27018" ||
+              !Array.isArray(hello.hosts) ||
+              hello.hosts.length !== 1 ||
+              hello.hosts[0] !== "localhost:27018" ||
+              (hello.passives ?? []).length ||
+              (hello.arbiters ?? []).length
+            ) {
+              printjson(hello);
+              quit(1);
+            }
+            printjson({ setName: hello.setName, primary: hello.primary, hosts: hello.hosts });
+          '
+
+      - name: Show MongoDB logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          if docker container inspect "$MONGO_CONTAINER" >/dev/null 2>&1; then
+            docker logs "$MONGO_CONTAINER"
+          fi
+
+      - name: Remove temporary container
+        if: always()
+        shell: bash
+        run: |
+          if docker container inspect "$MONGO_CONTAINER" >/dev/null 2>&1; then
+            docker rm --force --volumes "$MONGO_CONTAINER"
+          fi
